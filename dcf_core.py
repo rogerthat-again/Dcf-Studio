@@ -251,22 +251,32 @@ def fetch_company(symbol: str) -> CompanyData:
         if fin_currency != "INR":
             cd.warnings.append(f"CRITICAL WARNING: Financial statements are reported in {fin_currency}. A standard DCF will produce wildly inaccurate results.")
 
-        ratios = calculate_ratios(t, cd.price, cd.shares)
-        cd.ratios = ratios
-        cd.ratio_source = ratios.get("source", "Statements")
+        # Fallbacks for when Yahoo's profile (t.info) comes back empty, e.g. on cloud servers
+        if not cd.price or cd.price <= 0:
+            try:
+                cd.price = _safe_float(t.fast_info["lastPrice"])
+            except Exception:
+                pass
+        if not cd.price or cd.price <= 0:
+            try:
+                cd.price = float(t.history(period="5d")["Close"].dropna().iloc[-1])
+            except Exception:
+                cd.warnings.append("Live price unavailable. Enter CMP under 'Company numbers'.")
+        if not cd.shares:
+            try:
+                cd.shares = _safe_float(t.fast_info["shares"])
+            except Exception:
+                cd.warnings.append("Share count unavailable. Enter it under 'Company numbers'.")
+
+        try:
+            cd.ratios = calculate_ratios(t, cd.price, cd.shares)
+        except Exception:
+            cd.ratios = {"source": "Calculation Failed"}
+        cd.ratio_source = cd.ratios.get("source", "Statements")
 
         tl, tm, th = (info.get(k) for k in ("targetLowPrice", "targetMeanPrice", "targetHighPrice"))
         if all(tl and tm and th and _safe_float(v) is not None for v in (tl, tm, th)):
             cd.targets = (_safe_float(tl), _safe_float(tm), _safe_float(th))
-        try:
-            fi = t.fast_info
-            if cd.price is None:
-                cd.price = _safe_float(fi.get("last_price"))
-            if cd.shares is None:
-                cd.shares = _safe_float(fi.get("shares"))
-        except Exception:
-            pass
-
         inc, bs, cf = t.financials, t.balance_sheet, t.cashflow
         da = _pick(cf, ["Depreciation And Amortization", "Depreciation Amortization Depletion"])
         if da is None:
