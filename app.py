@@ -108,7 +108,8 @@ selected = st.radio("Explore a case", ["Bear", "Base", "Bull"], index=1, horizon
 tab_over, tab_ratios, tab_why, tab_math, tab_more = st.tabs(["Overview", "Financial Ratios", "Why this price", "Show the math", "More tools"])
 
 if revenue0 <= 0 or shares_cr <= 0 or price <= 0:
-    st.error("Revenue, shares outstanding and CMP must all be above zero.")
+    missing = [n for n, v in (("Starting revenue", revenue0), ("Shares outstanding", shares_cr), ("CMP", price)) if v <= 0]
+    st.error(f"Missing data: {', '.join(missing)}. Enter it under 'Company numbers' in the sidebar.")
     st.stop()
 base = dc.DCFInputs(revenue0, growth, margin, tax, da, capex, nwc, wacc, tg, net_debt, shares_cr, 5, minority, da * tcx)
 if base.wacc <= base.terminal_growth:
