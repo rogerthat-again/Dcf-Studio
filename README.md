@@ -157,7 +157,7 @@ DCF Studio follows an FCFF-based Discounted Cash Flow approach.
 ### Free Cash Flow to Firm (FCFF)
 
 $$
-FCFF = NOPAT + D\&A - CapEx - \Delta NWC
+FCFF = NOPAT + Depreciation - CapEx - \Delta NWC
 $$
 
 ### Enterprise Value
