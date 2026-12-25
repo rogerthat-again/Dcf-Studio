@@ -4,7 +4,9 @@ Basic stable version with AI Demerger Updater.
 """
 from __future__ import annotations
 
+import logging
 import re
+import time
 from dataclasses import dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from io import BytesIO, StringIO
@@ -14,6 +16,19 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+import dcf_validation as dv
+import market_data as md
+
+log = logging.getLogger("dcf.core")
+
+
+class PartialResult(Exception):
+    """Raised inside a cached function when the result is incomplete, so Streamlit does not cache it."""
+
+    def __init__(self, partial):
+        super().__init__("partial result")
+        self.partial = partial
 
 CR = 1e7
 
@@ -90,81 +105,86 @@ def _get_latest(df, names):
     return None
 
 
-def calculate_ratios(ticker, price: float | None, shares_out: float | None) -> dict:
+def _safe_info(ticker) -> dict:
     try:
-        inc = ticker.financials
-        bs = ticker.balance_sheet
-        cf = ticker.cashflow
-    except Exception:
-        return {"source": "Calculation Failed"}
+        return ticker.info or {}
+    except Exception:  # noqa: BLE001
+        return {}
 
-    revenue = _get_latest(inc, ["Total Revenue", "Operating Revenue"])
-    ebit = _get_latest(inc, ["EBIT", "Operating Income"])
-    net_income = _get_latest(inc, ["Net Income", "Net Income Common Stockholders"])
-    
-    total_assets = _get_latest(bs, ["Total Assets"])
-    curr_assets = _get_latest(bs, ["Current Assets", "Total Current Assets"])
-    curr_liab = _get_latest(bs, ["Current Liabilities", "Total Current Liabilities"])
-    total_debt = _get_latest(bs, ["Total Debt"])
-    cash = _get_latest(bs, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
-    equity = _get_latest(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest"])
-    
-    op_cash = _get_latest(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"])
+
+def ratio_base(ticker, info: dict | None = None) -> dict | None:
+    """Price-independent numbers taken from the statements. Missing items stay None (never silently 0)."""
+    try:
+        inc, bs, cf = ticker.financials, ticker.balance_sheet, ticker.cashflow
+    except Exception:  # noqa: BLE001
+        return None
+    info = _safe_info(ticker) if info is None else info
     capex = _get_latest(cf, ["Capital Expenditure", "Purchase Of PPE"])
-    capex = abs(capex) if capex is not None else 0
-
-    div_yield = None
+    base = dict(
+        revenue=_get_latest(inc, ["Total Revenue", "Operating Revenue"]),
+        ebit=_get_latest(inc, ["EBIT", "Operating Income"]),
+        net_income=_get_latest(inc, ["Net Income", "Net Income Common Stockholders"]),
+        total_assets=_get_latest(bs, ["Total Assets"]),
+        curr_assets=_get_latest(bs, ["Current Assets", "Total Current Assets"]),
+        curr_liab=_get_latest(bs, ["Current Liabilities", "Total Current Liabilities"]),
+        total_debt=_get_latest(bs, ["Total Debt"]),
+        cash=_get_latest(bs, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"]),
+        equity=_get_latest(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest"]),
+        op_cash=_get_latest(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"]),
+        capex=abs(capex) if capex is not None else None,
+        eps=_safe_float(info.get("trailingEps")),
+        earnings_growth=_safe_float(info.get("earningsGrowth")),
+        peg_reported=_safe_float(info.get("pegRatio")),
+        dps_ttm=None,
+    )
     try:
         divs = ticker.dividends
-        if divs is not None and len(divs) > 0 and price and price > 0:
-            one_year_ago = datetime.now() - timedelta(days=365)
+        if divs is not None and len(divs) > 0:
+            cutoff = pd.Timestamp(datetime.now() - timedelta(days=365))
             if divs.index.tz is not None:
-                one_year_ago = pd.Timestamp(one_year_ago).tz_localize(divs.index.tz)
-            else:
-                one_year_ago = pd.Timestamp(one_year_ago)
-            ttm_divs = divs[divs.index > one_year_ago]
-            div_yield = ttm_divs.sum() / price
-    except Exception:
+                cutoff = cutoff.tz_localize(divs.index.tz)
+            base["dps_ttm"] = float(divs[divs.index > cutoff].sum())
+    except Exception:  # noqa: BLE001
         pass
+    return base
 
-    roe = (net_income / equity) if (net_income is not None and equity and equity > 0) else None
-    opm = (ebit / revenue) if (ebit is not None and revenue and revenue > 0) else None
-    npm = (net_income / revenue) if (net_income is not None and revenue and revenue > 0) else None
-    
-    de = (total_debt / equity) if (total_debt is not None and equity and equity > 0) else None
-    cr = (curr_assets / curr_liab) if (curr_assets is not None and curr_liab and curr_liab > 0) else None
-    
-    capital_employed = (total_assets - curr_liab) if (total_assets is not None and curr_liab is not None) else None
-    roce = (ebit / capital_employed) if (ebit is not None and capital_employed and capital_employed > 0) else None
 
-    eps = _safe_float(ticker.info.get("trailingEps"))
-    pe = (price / eps) if (price and eps and eps > 0) else None
-    
-    book_value = (equity / shares_out) if (equity is not None and shares_out and shares_out > 0) else None
-    pb = (price / book_value) if (price and book_value and book_value > 0) else None
-    
-    mcap = price * shares_out if (price and shares_out) else None
-    ps = (mcap / revenue) if (mcap and revenue and revenue > 0) else None
-    
-    ev = (mcap + (total_debt or 0) - (cash or 0)) if mcap else None
-    ev_ebit = (ev / ebit) if (ev and ebit and ebit > 0) else None
-    
-    fcf = (op_cash - capex) if op_cash is not None else None
-    fcf_yield = (fcf / mcap) if (fcf and mcap and mcap > 0) else None
-    
+def ratios_from_base(b: dict | None, price: float | None, shares_out: float | None) -> dict:
+    if not b:
+        return {"source": "Calculation Failed"}
+    rev, ebit, ni, eq = b["revenue"], b["ebit"], b["net_income"], b["equity"]
+    pos = lambda x: x is not None and x > 0
+    price = price if pos(price) else None
+    shares_out = shares_out if pos(shares_out) else None
+    roe = ni / eq if ni is not None and pos(eq) else None
+    opm = ebit / rev if ebit is not None and pos(rev) else None
+    npm = ni / rev if ni is not None and pos(rev) else None
+    de = b["total_debt"] / eq if b["total_debt"] is not None and pos(eq) else None
+    cr = b["curr_assets"] / b["curr_liab"] if b["curr_assets"] is not None and pos(b["curr_liab"]) else None
+    ce = b["total_assets"] - b["curr_liab"] if b["total_assets"] is not None and b["curr_liab"] is not None else None
+    roce = ebit / ce if ebit is not None and pos(ce) else None
+    pe = price / b["eps"] if price and pos(b["eps"]) else None
+    bv = eq / shares_out if eq is not None and shares_out else None
+    pb = price / bv if price and pos(bv) else None
+    mcap = price * shares_out if price and shares_out else None
+    ps = mcap / rev if mcap and pos(rev) else None
+    ev = mcap + b["total_debt"] - b["cash"] if mcap and b["total_debt"] is not None and b["cash"] is not None else None
+    ev_ebit = ev / ebit if ev and pos(ebit) else None
+    fcf = b["op_cash"] - b["capex"] if b["op_cash"] is not None and b["capex"] is not None else None
+    fcf_yield = fcf / mcap if fcf and mcap else None
+    div_yield = b["dps_ttm"] / price if price and b["dps_ttm"] is not None else None
     peg = None
-    if pe and ticker.info.get("earningsGrowth") and ticker.info["earningsGrowth"] > 0:
-        peg = pe / (ticker.info["earningsGrowth"] * 100)
-    elif pe and ticker.info.get("pegRatio"):
-        peg = _safe_float(ticker.info["pegRatio"])
+    if pe and b["earnings_growth"] and b["earnings_growth"] > 0:
+        peg = pe / (b["earnings_growth"] * 100)
+    elif pe and b["peg_reported"]:
+        peg = b["peg_reported"]
+    return {"source": "Statements", "roe": roe, "roce": roce, "opm": opm, "npm": npm, "debt_to_equity": de,
+            "current_ratio": cr, "pe_ratio": pe, "pb_ratio": pb, "div_yield": div_yield, "ps_ratio": ps,
+            "ev_ebit": ev_ebit, "fcf_yield": fcf_yield, "peg": peg}
 
-    return {
-        "source": "Statements",
-        "roe": roe, "roce": roce, "opm": opm, "npm": npm,
-        "debt_to_equity": de, "current_ratio": cr,
-        "pe_ratio": pe, "pb_ratio": pb, "div_yield": div_yield,
-        "ps_ratio": ps, "ev_ebit": ev_ebit, "fcf_yield": fcf_yield, "peg": peg,
-    }
+
+def calculate_ratios(ticker, price: float | None, shares_out: float | None) -> dict:
+    return ratios_from_base(ratio_base(ticker), price, shares_out)
 
 
 @dataclass
@@ -193,6 +213,25 @@ class CompanyData:
     est_revenue_growth: float | None = None
     est_earnings_growth: float | None = None
 
+    # data provenance and quality (added for transparency)
+    industry: str | None = None
+    category: str = "unknown"            # see dcf_validation.classify_company
+    category_reason: str = ""
+    fin_currency: str | None = None
+    info_price: float | None = None      # price from Yahoo's profile, used only to cross-check the share count
+    quote: object | None = None          # market_data.Quote when a validated price was found
+    price_attempts: list = field(default_factory=list)
+    ratio_base: dict | None = None
+    sources: dict = field(default_factory=dict)
+    dup_years: list = field(default_factory=list)
+    profile_ok: bool = False
+    fetched_at: float = field(default_factory=time.time)
+
+    @property
+    def incomplete(self) -> bool:
+        """True when a retry could help, so the result must not be cached as if it were final."""
+        return (not self.profile_ok) or self.price is None or not self.shares or self.hist.empty
+
     def available(self) -> dict:
         h = self.hist
         has = lambda c: (c in h.columns) and h[c].notna().any()
@@ -214,70 +253,65 @@ def _pick(df, names):
     return None
 
 
-def fetch_company(symbol: str) -> CompanyData:
-    cd = CompanyData(symbol=symbol, name=symbol)
+def _call(fn, default=None, attempts: int = 2):
+    """Run a network call with retries; log and return `default` if it still fails."""
+    try:
+        return md.retry(fn, attempts=attempts, base_delay=0.8)
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s failed: %s", getattr(fn, "__name__", "call"), type(e).__name__)
+        return default
+
+
+def fetch_fundamentals(symbol: str, listed_name: str | None = None) -> CompanyData:
+    """Company profile and annual statements from Yahoo. Does not fetch the live price (see attach_price)."""
+    cd = CompanyData(symbol=symbol, name=listed_name or symbol)
     try:
         t = yf.Ticker(f"{symbol}.NS")
-        info = {}
-        try:
-            info = t.info or {}
-        except Exception:
-            cd.warnings.append("Yahoo company profile unavailable.")
-        cd.name = info.get("longName") or info.get("shortName") or symbol
-        cd.sector = info.get("sector")
-        cd.price = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
-        
+        info = _call(lambda: t.info or {}, default=None)
+        cd.profile_ok = bool(info) and bool(info.get("longName") or info.get("shortName") or info.get("sector"))
+        info = info or {}
+        if not cd.profile_ok:
+            cd.warnings.append("Yahoo's company profile is unavailable right now, so sector, market cap and analyst "
+                               "data are missing. Bank/financial checks rely on the company name and a symbol list.")
+        else:
+            cd.sources["profile"] = "Yahoo Finance"
+        cd.name = info.get("longName") or info.get("shortName") or listed_name or symbol
+        cd.sector, cd.industry = info.get("sector"), info.get("industry")
+        cd.info_price = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
         cd.est_revenue_growth = _safe_float(info.get("revenueGrowth"))
         cd.est_earnings_growth = _safe_float(info.get("earningsGrowth"))
 
         yahoo_shares = _safe_float(info.get("sharesOutstanding"))
-        if info.get("marketCap") and cd.price and cd.price > 0:
-            cd.mcap_cr = _safe_float(info["marketCap"]) / CR
-            implied_shares = (cd.mcap_cr * CR) / cd.price
-            if yahoo_shares is None or (abs(yahoo_shares - implied_shares) / implied_shares > 0.10):
-                cd.shares = implied_shares
-                cd.warnings.append("Yahoo's reported share count was severely mismatched with Market Cap. Corrected using implied shares.")
+        mcap = _safe_float(info.get("marketCap"))
+        if mcap and cd.info_price and cd.info_price > 0:
+            cd.mcap_cr = mcap / CR
+            implied = mcap / cd.info_price
+            if yahoo_shares is None or abs(yahoo_shares - implied) / implied > 0.10:
+                cd.shares = implied
+                cd.sources["shares"] = "Yahoo Finance market cap / price"
+                if yahoo_shares is not None:
+                    cd.warnings.append("Yahoo's reported share count was severely mismatched with Market Cap. Corrected using implied shares.")
             else:
                 cd.shares = yahoo_shares
-        else:
-            cd.shares = yahoo_shares
+                cd.sources["shares"] = "Yahoo Finance"
+        elif yahoo_shares:
+            cd.shares, cd.sources["shares"] = yahoo_shares, "Yahoo Finance"
 
-        cd.beta = _safe_float(info.get("beta"))
-        cd.eps = _safe_float(info.get("trailingEps"))
-        cd.n_analysts = info.get("numberOfAnalystOpinions")
-        cd.recommendation = info.get("recommendationKey")
-        
-        fin_currency = info.get("financialCurrency", "INR")
-        if fin_currency != "INR":
-            cd.warnings.append(f"CRITICAL WARNING: Financial statements are reported in {fin_currency}. A standard DCF will produce wildly inaccurate results.")
-
-        # Fallbacks for when Yahoo's profile (t.info) comes back empty, e.g. on cloud servers
-        if not cd.price or cd.price <= 0:
-            try:
-                cd.price = _safe_float(t.fast_info["lastPrice"])
-            except Exception:
-                pass
-        if not cd.price or cd.price <= 0:
-            try:
-                cd.price = float(t.history(period="5d")["Close"].dropna().iloc[-1])
-            except Exception:
-                cd.warnings.append("Live price unavailable. Enter CMP under 'Company numbers'.")
-        if not cd.shares:
-            try:
-                cd.shares = _safe_float(t.fast_info["shares"])
-            except Exception:
-                cd.warnings.append("Share count unavailable. Enter it under 'Company numbers'.")
-
-        try:
-            cd.ratios = calculate_ratios(t, cd.price, cd.shares)
-        except Exception:
-            cd.ratios = {"source": "Calculation Failed"}
-        cd.ratio_source = cd.ratios.get("source", "Statements")
+        cd.beta, cd.eps = _safe_float(info.get("beta")), _safe_float(info.get("trailingEps"))
+        cd.n_analysts, cd.recommendation = info.get("numberOfAnalystOpinions"), info.get("recommendationKey")
+        cd.fin_currency = info.get("financialCurrency") or ("INR" if not cd.profile_ok else None)
+        if cd.fin_currency and cd.fin_currency != "INR":
+            cd.warnings.append(f"CRITICAL WARNING: Financial statements are reported in {cd.fin_currency}. A standard DCF will produce wildly inaccurate results.")
 
         tl, tm, th = (info.get(k) for k in ("targetLowPrice", "targetMeanPrice", "targetHighPrice"))
         if all(tl and tm and th and _safe_float(v) is not None for v in (tl, tm, th)):
             cd.targets = (_safe_float(tl), _safe_float(tm), _safe_float(th))
-        inc, bs, cf = t.financials, t.balance_sheet, t.cashflow
+
+        empty = pd.DataFrame()
+        tries = 2 if cd.profile_ok else 1      # if Yahoo already failed once, do not stack more retries and timeouts
+        inc = _call(lambda: t.financials, empty, attempts=tries)
+        bs = _call(lambda: t.balance_sheet, empty, attempts=tries)
+        cf = _call(lambda: t.cashflow, empty, attempts=tries)
         da = _pick(cf, ["Depreciation And Amortization", "Depreciation Amortization Depletion"])
         if da is None:
             da = _pick(inc, ["Reconciled Depreciation"])
@@ -291,36 +325,92 @@ def fetch_company(symbol: str) -> CompanyData:
         series = {k: v for k, v in series.items() if v is not None}
         if series:
             h = pd.DataFrame(series)
-            h.index = pd.to_datetime(h.index).year
+            years = pd.to_datetime(h.index).year
+            cd.dup_years = sorted({int(y) for y in years[years.duplicated()]})
+            h.index = years
             cd.hist = h[~h.index.duplicated()].sort_index() / CR
+            if "revenue" in cd.hist.columns and cd.hist["revenue"].notna().any():
+                ys = cd.hist["revenue"].dropna().index
+                cd.sources["statements"] = f"Yahoo Finance annual statements, FY{int(ys[0])} to FY{int(ys[-1])}"
 
         try:
-            q = _pick(t.quarterly_financials, ["Total Revenue", "Operating Revenue"])
+            q = _pick(_call(lambda: t.quarterly_financials, empty, attempts=tries), ["Total Revenue", "Operating Revenue"])
             if q is not None and len(q) >= 4:
                 q = q.sort_index(ascending=False)
-                if (pd.Timestamp.today() - pd.Timestamp(q.index[0])).days < 400:
+                gaps = [(pd.Timestamp(a) - pd.Timestamp(b)).days for a, b in zip(q.index[:4], q.index[1:4])]
+                if (pd.Timestamp.today() - pd.Timestamp(q.index[0])).days < 400 and all(60 <= g <= 130 for g in gaps):
                     cd.ttm_revenue_cr = float(q.iloc[:4].sum()) / CR
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
+
         cash = _pick(bs, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
         debt = _pick(bs, ["Total Debt"])
         mino = _pick(bs, ["Minority Interest"])
         cd.cash_cr = _safe_float(cash.iloc[0]) / CR if cash is not None else None
         cd.debt_cr = _safe_float(debt.iloc[0]) / CR if debt is not None else None
         cd.minority_cr = _safe_float(mino.iloc[0]) / CR if mino is not None else None
-        try:
-            hh = t.history(period="1y")
-            if len(hh):
-                cd.range52 = (float(hh["Low"].min()), float(hh["High"].max()))
-        except Exception:
-            pass
-    except Exception as e:
+
+        if not cd.shares:
+            for src, df, names in (("balance sheet", bs, ["Ordinary Shares Number", "Share Issued"]),
+                                   ("income statement (average shares)", inc, ["Diluted Average Shares", "Basic Average Shares"])):
+                v = _get_latest(df, names)
+                if v and v > 0:
+                    cd.shares, cd.sources["shares"] = v, f"Yahoo Finance {src}"
+                    cd.warnings.append(f"Share count comes from the latest annual {src}, not from live data. Splits, bonus "
+                                       "issues or buybacks since then are not reflected. Verify it against NSE or Screener.")
+                    break
+        if not cd.shares:
+            fs = _call(lambda: _safe_float(t.fast_info["shares"]), None, attempts=1)
+            if fs:
+                cd.shares, cd.sources["shares"] = fs, "Yahoo Finance fast_info"
+        if not cd.shares:
+            cd.warnings.append("Share count unavailable. Enter it under 'Company numbers'.")
+
+        cd.ratio_base = ratio_base(t, info)
+        cd.ratios = ratios_from_base(cd.ratio_base, None, cd.shares)
+        cd.ratio_source = cd.ratios.get("source", "Statements")
+
+        hh = _call(lambda: t.history(period="1y"), None, attempts=1)
+        if hh is not None and len(hh):
+            cd.range52 = (float(hh["Low"].min()), float(hh["High"].max()))
+    except Exception as e:  # noqa: BLE001
+        log.exception("fundamentals fetch failed for %s", symbol)
         cd.warnings.append(f"Data fetch failed: {type(e).__name__}: {e}")
 
-    if cd.sector and "financial" in cd.sector.lower():
-        cd.warnings.append("CRITICAL WARNING: This is a bank/financial company. A standard FCFF DCF is mathematically invalid for banks.")
-
+    cls = dv.classify_company(symbol, cd.name, cd.sector, cd.industry)
+    cd.category, cd.category_reason = cls.category, cls.reason
+    if cls.is_financial:
+        cd.warnings.append(dv.FIN_WARNINGS[cls.category])
+    elif cls.category == "unknown":
+        cd.warnings.append("Sector is unavailable, so this company could not be checked for being a bank or lender. "
+                           "A standard FCFF DCF does not suit financial companies.")
     return cd
+
+
+def attach_price(cd: CompanyData, result: "md.QuoteResult") -> CompanyData:
+    """Return a copy of `cd` with the validated price (if any) and the price-dependent ratios filled in."""
+    cd = replace(cd, warnings=list(cd.warnings), sources=dict(cd.sources))
+    cd.price_attempts = result.attempts
+    if result.quote is None:
+        cd.price = None
+        cd.warnings.append("Share price could not be retrieved (" + result.failure_summary() + "). The DCF value is still "
+                           "calculated, but the comparison with the market price is unavailable. Enter a CMP under "
+                           "'Company numbers' to restore it.")
+    else:
+        q = result.quote
+        cd.price, cd.quote = q.price, q
+        when = f"{q.price_date:%d %b %Y}" if q.price_date else f"retrieved {q.retrieved_at:%d %b %Y %H:%M} UTC"
+        cd.sources["price"] = f"{q.source}, {when}"
+        cd.warnings.extend(result.warnings)
+    cd.ratios = ratios_from_base(cd.ratio_base, cd.price, cd.shares)
+    cd.ratio_source = cd.ratios.get("source", "Statements")
+    return cd
+
+
+def fetch_company(symbol: str, listed_name: str | None = None) -> CompanyData:
+    """Fundamentals plus a validated price, in one call (the app caches the two parts separately)."""
+    cd = fetch_fundamentals(symbol, listed_name)
+    return attach_price(cd, md.get_price_quote(symbol, reference_price=cd.info_price))
 
 
 def extract_guidance_from_news(cd: CompanyData) -> tuple[float | None, str]:
@@ -332,6 +422,8 @@ def extract_guidance_from_news(cd: CompanyData) -> tuple[float | None, str]:
         ]
         for p in patterns:
             for item in news_items:
+                if not dv.mentions_company(item["title"], cd.name):
+                    continue
                 title = item["title"].lower()
                 match = re.search(p, title)
                 if match:
@@ -344,53 +436,53 @@ def extract_guidance_from_news(cd: CompanyData) -> tuple[float | None, str]:
 
 
 def suggest_assumptions(cd: CompanyData) -> tuple[dict, list]:
-    h, notes = cd.hist, []
+    """Starting assumptions from history. Returns (assumptions, notes). `assumptions["alerts"]` holds
+    (level, text) items that must be shown prominently (revenue anomalies, non-comparable history)."""
+    h, notes, alerts = cd.hist, [], []
 
-    def ratio(col, lo, hi, default, label):
-        if col in h.columns and "revenue" in h.columns:
-            r = (h[col] / h["revenue"]).replace([np.inf, -np.inf], np.nan).dropna().tail(3)
+    def ratio(col, lo, hi, default, label, frame):
+        if col in frame.columns and "revenue" in frame.columns:
+            r = (frame[col] / frame["revenue"]).replace([np.inf, -np.inf], np.nan).dropna().tail(3)
             if len(r):
                 return float(np.clip(r.mean(), lo, hi))
         notes.append(f"{label}: no data found, default {default:.0%} used.")
         return default
 
-    growth, rev0 = 0.10, 0.0
-    is_demerger = False
-    forward_guidance = None
-    guidance_source = ""
-    
+    growth, rev0 = None, 0.0
+    is_break, placeholder = False, False
+    frame = h
     if "revenue" in h.columns and h["revenue"].notna().any():
         rev = h["revenue"].dropna()
         rev0 = float(rev.iloc[-1])
-        
-        if len(rev) >= 3:
-            cagr = (rev.iloc[-1] / rev.iloc[0]) ** (1 / (len(rev) - 1)) - 1
-            yoy = rev.pct_change().dropna()
-            median_yoy = yoy.median()
-            
-            historical_growth = (cagr * 0.4) + (median_yoy * 0.6)
-            growth = float(np.clip(historical_growth, -0.20, 0.40))
-            
-            if yoy.min() < -0.20:
-                news_items = fetch_news(cd.name, limit=50, days=365)
-                titles = " ".join([n["title"].lower() for n in news_items])
-                demerger_words = ["demerger", "spin-off", "spin off", "scheme of arrangement", "hiving off", "merger"]
-                distress_words = ["loss", "fraud", "penalty", "market share", "probe", "downgrade", "ban", "slump", "decline"]
-                
-                is_dem = any(w in titles for w in demerger_words)
-                is_dis = any(w in titles for w in distress_words)
-                
-                if is_dem:
-                    is_demerger = True
-                    notes.append("🤖 AI ANALYSIS: A massive revenue drop was detected, and recent news confirms a demerger/restructuring. The model has automatically normalized the assumptions to reflect the new entity.")
-                elif is_dis:
-                    notes.append("🚨 AI ANALYSIS: A massive revenue drop was detected, and recent news points to operational distress (losses/penalties). The model has not artificially inflated the growth rate. Please review the assumptions.")
-                else:
-                    notes.append("⚠️ AI ANALYSIS: A massive revenue drop was detected, but the news context is unclear. The model has smoothed the growth rate, but manual verification is required.")
-        elif len(rev) >= 2:
-            growth = float(np.clip((rev.iloc[-1] / rev.iloc[0]) ** (1 / (len(rev) - 1)) - 1, -0.20, 0.40))
-        else:
-            notes.append("Revenue growth: not enough history, default 10% used.")
+        gaps = dv.year_gaps(rev)
+        if gaps:
+            notes.append("Annual figures are missing between " + ", ".join(f"FY{a} and FY{b}" for a, b in gaps) +
+                         ". Growth is measured over the real number of years, not the number of rows.")
+        anomalies = dv.find_revenue_anomalies(rev, cd.ttm_revenue_cr)
+        seg = rev
+        if anomalies:
+            is_break = True
+            seg = dv.comparable_segment(rev, anomalies)
+            found = dv.classify_headlines(fetch_news(cd.name, limit=50, days=365), cd.name)
+            alerts.append(("warn", "REVENUE ANOMALY: " + " ".join(a.describe() for a in anomalies) + " " +
+                           dv.evidence_text(found) + " Past growth is not extrapolated across this break; "
+                           "check company filings and review the assumptions."))
+            if len(seg) >= 1:
+                frame = h.loc[h.index >= int(seg.index[0])]
+            if len(seg) < 3:
+                notes.append("Too few comparable years after the break to measure growth, so history is not used for the growth rate.")
+        if len(seg) >= 3:
+            cagr, yoy = dv.cagr_span(seg), [c[4] for c in dv.consecutive_yoy(seg)]
+            parts = [(cagr, 0.4)] if cagr is not None else []
+            if yoy:
+                parts.append((float(np.median(yoy)), 0.6))
+            if parts:
+                growth = float(np.clip(sum(v * w for v, w in parts) / sum(w for _, w in parts), -0.20, 0.40))
+        elif len(seg) == 2 and not is_break:
+            c = dv.cagr_span(seg)
+            growth = float(np.clip(c, -0.20, 0.40)) if c is not None else None
+        elif not is_break:
+            notes.append("Revenue growth: not enough history.")
     else:
         notes.append("Revenue: no data found, please enter it manually.")
 
@@ -398,39 +490,44 @@ def suggest_assumptions(cd: CompanyData) -> tuple[dict, list]:
     if cd.est_revenue_growth is not None and cd.est_revenue_growth > 0:
         capped_forward = min(cd.est_revenue_growth, 0.20)
         notes.append(f"📈 CONSENSUS: Forward revenue growth is {cd.est_revenue_growth:.1%}. (Capped at {capped_forward:.1%}).")
-
     guidance_val, guidance_source = extract_guidance_from_news(cd)
+    forward_guidance = min(guidance_val, 0.20) if guidance_val is not None else None
     if guidance_val is not None:
-        forward_guidance = min(guidance_val, 0.20)
-        notes.append(f"📰 AI GUIDANCE PARSER: Found explicit management guidance of {guidance_val:.1%} in recent news. (Capped at {forward_guidance:.1%}). {guidance_source}")
+        notes.append(f"📰 GUIDANCE PARSER: Found explicit management guidance of {guidance_val:.1%} in recent news. "
+                     f"(Capped at {forward_guidance:.1%}). {guidance_source}")
 
-    ebit_margin = ratio("ebit", -0.20, 0.60, 0.15, "EBIT margin")
-    da_pct = ratio("da", 0.0, 0.30, 0.04, "D&A")
-    capex_pct = ratio("capex", 0.0, 0.25, 0.05, "Capex")
+    ebit_margin = ratio("ebit", -0.20, 0.60, 0.15, "EBIT margin", frame)
+    da_pct = ratio("da", 0.0, 0.30, 0.04, "D&A", frame)
+    capex_pct = ratio("capex", 0.0, 0.25, 0.05, "Capex", frame)
+    if is_break:
+        notes.append("Margin, D&A and capex come from the years after the break (or from all years if none exist). "
+                     "They may describe a different business from the one valued today.")
 
-    if is_demerger:
+    if growth is None:
         if forward_guidance is not None:
             growth = min(forward_guidance, 0.15)
-            notes.append(f"🛠️ NORMALIZATION ENGINE: Demerger detected. Using management guidance capped at 15% for the new entity.")
+            notes.append(f"Growth set to management guidance capped at 15% ({growth:.1%}) because history is not comparable.")
         elif capped_forward is not None:
             growth = min(capped_forward, 0.15)
-            notes.append(f"🛠️ NORMALIZATION ENGINE: Demerger detected. Using analyst consensus capped at 15% for the new entity.")
+            notes.append(f"Growth set to analyst consensus capped at 15% ({growth:.1%}) because history is not comparable.")
         else:
-            growth = 0.05
-            notes.append("🛠️ NORMALIZATION ENGINE: Because of the demerger, historical margins and capex were heavily distorted. Base case reset to 5% growth.")
-        
-        ebit_margin = max(ebit_margin, 0.10)
-        capex_pct = min(capex_pct, 0.06)
-    else:
-        if forward_guidance is not None:
-            growth = (growth * 0.7) + (forward_guidance * 0.3)
-            notes.append(f"🛠️ MODEL ADJUSTMENT: Blended historical growth (70%) with management guidance (30%) to {growth:.1%}.")
-        elif capped_forward is not None:
-            growth = (growth * 0.7) + (capped_forward * 0.3)
-            notes.append(f"🛠️ MODEL ADJUSTMENT: Blended historical growth (70%) with analyst consensus (30%) to {growth:.1%}.")
+            growth, placeholder = (0.05 if is_break else 0.10), True
+            alerts.append(("warn", f"PLACEHOLDER ASSUMPTION: Revenue growth is set to {growth:.0%} only because no "
+                                   "comparable history, guidance or consensus was available. It is not derived from data. "
+                                   "Review it before relying on the valuation."))
+    elif forward_guidance is not None:
+        growth = growth * 0.7 + forward_guidance * 0.3
+        notes.append(f"🛠️ MODEL ADJUSTMENT: Blended historical growth (70%) with management guidance (30%) to {growth:.1%}.")
+    elif capped_forward is not None:
+        growth = growth * 0.7 + capped_forward * 0.3
+        notes.append(f"🛠️ MODEL ADJUSTMENT: Blended historical growth (70%) with analyst consensus (30%) to {growth:.1%}.")
 
-    if ebit_margin < 0.01: ebit_margin = 0.05
-    if growth < -0.05: growth = 0.02
+    if ebit_margin < 0.01:
+        notes.append(f"EBIT margin from history was {ebit_margin:.1%}; a 5% placeholder margin is used instead. Review it.")
+        ebit_margin = 0.05
+    if growth < -0.05:
+        notes.append(f"Growth from history was {growth:.1%}; a 2% placeholder is used instead of extrapolating a steep decline. Review it.")
+        growth = 0.02
 
     tax = 0.25
     if {"tax", "pretax"} <= set(h.columns):
@@ -443,11 +540,10 @@ def suggest_assumptions(cd: CompanyData) -> tuple[dict, list]:
     basis = "last fiscal year"
     if cd.ttm_revenue_cr and cd.ttm_revenue_cr > 0:
         rev0, basis = cd.ttm_revenue_cr, "trailing 12 months"
-        
-    return {"revenue0": rev0, "revenue_basis": basis, "growth": growth,
-            "ebit_margin": ebit_margin, "tax_rate": tax,
-            "da_pct": da_pct, "capex_pct": capex_pct,
-            "nwc_pct": 0.10}, notes
+
+    return {"revenue0": rev0, "revenue_basis": basis, "growth": growth, "ebit_margin": ebit_margin, "tax_rate": tax,
+            "da_pct": da_pct, "capex_pct": capex_pct, "nwc_pct": 0.10, "alerts": alerts,
+            "history_comparable": not is_break, "placeholder_growth": placeholder}, notes
 
 
 @dataclass(frozen=True)
@@ -606,10 +702,12 @@ def hist_stats(hist: pd.DataFrame) -> dict:
     st = {}
     if "revenue" in hist.columns and hist["revenue"].notna().sum() >= 2:
         rev = hist["revenue"].dropna()
-        yoy = rev.pct_change().dropna()
-        if rev.iloc[0] > 0 and rev.iloc[-1] > 0:
-            st.update(n=len(rev) - 1, cagr=(rev.iloc[-1] / rev.iloc[0]) ** (1 / (len(rev) - 1)) - 1,
-                      best=float(yoy.max()), worst=float(yoy.min()))
+        yoy = [c[4] for c in dv.consecutive_yoy(rev)]
+        cagr = dv.cagr_span(rev)
+        if cagr is not None:
+            st.update(n=int(rev.index[-1]) - int(rev.index[0]), cagr=cagr)
+        if yoy:
+            st.update(best=float(max(yoy)), worst=float(min(yoy)))
     if {"revenue", "ebit"} <= set(hist.columns):
         m = (hist["ebit"] / hist["revenue"]).replace([np.inf, -np.inf], np.nan).dropna()
         if len(m):
@@ -634,7 +732,9 @@ def explain_scenario(s: DCFInputs, base: DCFInputs, name: str, stats: dict) -> l
         diff = (s.growth - stats["cagr"]) * 100
         rel = ("in line with" if abs(diff) < 0.5 else f"{abs(diff):.1f} pp {'above' if diff > 0 else 'below'}")
         extra = ""
-        if s.growth > stats["best"]:
+        if "best" not in stats:
+            pass
+        elif s.growth > stats["best"]:
             extra = f" This is above the best single year in the data ({stats['best']:.1%})."
         elif s.growth < stats["worst"]:
             extra = f" This is below the worst single year in the data ({stats['worst']:.1%})."
@@ -662,7 +762,9 @@ def ebitda_last(cd: CompanyData):
     return None
 
 
-def multiples_check(cd: CompanyData, i: DCFInputs, r: dict, price: float) -> list[dict]:
+def multiples_check(cd: CompanyData, i: DCFInputs, r: dict, price: float | None) -> list[dict]:
+    if not price or price <= 0:
+        return []
     rows, mkt_ev = [], price * i.shares_cr + i.net_debt + i.minority
     if cd.eps and cd.eps > 0 and np.isfinite(r["per_share"]):
         rows.append(dict(metric="P/E (trailing)", market=price / cd.eps, dcf=r["per_share"] / cd.eps))
@@ -691,37 +793,54 @@ def tag_headline(title: str) -> str:
     return "bull" if b > d else "bear" if d > b else "neutral"
 
 
+_NEWS_CACHE: dict = {}
+NEWS_TTL = 1800
+
+
+def _fetch_news_raw(name: str, limit: int, days: int) -> list[dict]:
+    import xml.etree.ElementTree as ET
+    import requests
+    short = re.sub(r"\b(limited|ltd\.?|corporation|corp\.?)\b", "", name, flags=re.I).strip()
+    url = (f"https://news.google.com/rss/search?q={quote(short + ' stock when:' + str(days) + 'd')}"
+           "&hl=en-IN&gl=IN&ceid=IN:en")
+    r = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    items = []
+    for it in ET.fromstring(r.content).iter("item"):
+        title, src = (it.findtext("title") or "").strip(), (it.findtext("source") or "").strip()
+        if src and title.endswith(f" - {src}"):
+            title = title[: -len(src) - 3]
+        try:
+            date = parsedate_to_datetime(it.findtext("pubDate")).strftime("%d %b %Y")
+        except Exception:  # noqa: BLE001
+            date = ""
+        items.append(dict(title=title, source=src, link=(it.findtext("link") or "").strip(),
+                          date=date, tag=tag_headline(title)))
+        if len(items) >= limit:
+            break
+    return items
+
+
 def fetch_news(name: str, limit: int = 15, days: int = 30) -> list[dict]:
+    """Google News headlines. Successful results are cached for 30 minutes; failures are not cached."""
+    key = (name, limit, days)
+    hit = _NEWS_CACHE.get(key)
+    if hit and time.time() - hit[0] < NEWS_TTL:
+        return hit[1]
     try:
-        import xml.etree.ElementTree as ET
-        import requests
-        short = re.sub(r"\b(limited|ltd\.?|corporation|corp\.?)\b", "", name, flags=re.I).strip()
-        url = (f"https://news.google.com/rss/search?q={quote(short + ' stock when:' + str(days) + 'd')}"
-               "&hl=en-IN&gl=IN&ceid=IN:en")
-        r = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
-        r.raise_for_status()
-        items = []
-        for it in ET.fromstring(r.content).iter("item"):
-            title, src = (it.findtext("title") or "").strip(), (it.findtext("source") or "").strip()
-            if src and title.endswith(f" - {src}"):
-                title = title[: -len(src) - 3]
-            try:
-                date = parsedate_to_datetime(it.findtext("pubDate")).strftime("%d %b %Y")
-            except Exception:
-                date = ""
-            items.append(dict(title=title, source=src, link=(it.findtext("link") or "").strip(),
-                              date=date, tag=tag_headline(title)))
-            if len(items) >= limit:
-                break
-        return items
-    except Exception:
+        items = md.retry(lambda: _fetch_news_raw(name, limit, days), attempts=2, base_delay=0.5)
+    except Exception as e:  # noqa: BLE001
+        log.warning("news fetch failed: %s", type(e).__name__)
         return []
+    _NEWS_CACHE[key] = (time.time(), items)
+    return items
 
 
 def export_excel(name: str, scenario: str, i: DCFInputs, r: dict, scen_values: dict,
-                 grid: pd.DataFrame, price: float) -> bytes:
+                 grid: pd.DataFrame, price: float | None, price_note: str = "") -> bytes:
     summary = pd.DataFrame([
-        ("Company", name), ("Scenario shown", scenario), ("Market price (INR)", price),
+        ("Company", name), ("Scenario shown", scenario),
+        ("Market price (INR)", price if price and price > 0 else "unavailable"), ("Market price source", price_note or "user input"),
         ("Value per share (INR)", r["per_share"]), ("Enterprise value (INR cr)", r["ev"]),
         ("PV of forecast FCFF (INR cr)", r["pv_fcff"]), ("Terminal value (INR cr)", r["tv"]),
         ("PV of terminal value (INR cr)", r["pv_tv"]), ("Net debt (INR cr)", i.net_debt),
@@ -736,7 +855,7 @@ def export_excel(name: str, scenario: str, i: DCFInputs, r: dict, scen_values: d
     g.index = [f"WACC {x * 100:.1f}%" for x in g.index]
     g.columns = [f"g {x * 100:.2f}%" for x in g.columns]
     scen = pd.DataFrame({"Scenario": list(scen_values), "Value per share (INR)": list(scen_values.values()),
-                         "vs market": [v / price - 1 if price else None for v in scen_values.values()]})
+                         "vs market": [v / price - 1 if price and price > 0 and np.isfinite(v) else None for v in scen_values.values()]})
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         summary.to_excel(xw, sheet_name="Summary", index=False)
@@ -766,9 +885,9 @@ def implied_growth(i: DCFInputs, price: float):
     return (lo + hi) / 2
 
 
-def data_checks(cd: CompanyData, price: float, shares_cr: float) -> list[tuple[str, str]]:
+def data_checks(cd: CompanyData, price: float | None, shares_cr: float) -> list[tuple[str, str]]:
     out = []
-    if cd.mcap_cr and price > 0 and shares_cr > 0:
+    if cd.mcap_cr and price and price > 0 and shares_cr > 0:
         gap = price * shares_cr / cd.mcap_cr - 1
         if abs(gap) > 0.15:
             out.append(("warn", f"Price x shares is {gap:+.0%} different from Yahoo's market cap "
@@ -776,13 +895,15 @@ def data_checks(cd: CompanyData, price: float, shares_cr: float) -> list[tuple[s
                                 "against NSE or Screener."))
         else:
             out.append(("ok", "Price x shares matches Yahoo's market cap, so the share count looks right."))
+    else:
+        out.append(("warn", "Not enough data to cross-check the share count (market cap or price unavailable). "
+                            "Compare it with NSE or Screener."))
     if cd.ttm_revenue_cr and "revenue" in cd.hist.columns and cd.hist["revenue"].notna().any():
         last = float(cd.hist["revenue"].dropna().iloc[-1])
         if last > 0 and abs(cd.ttm_revenue_cr / last - 1) > 0.5:
             out.append(("warn", "Trailing-12-month revenue differs by more than 50% from the last annual figure. "
                                 "Check for a recent merger, demerger or data error."))
-    if cd.sector and "financial" in cd.sector.lower():
-        out.append(("warn", "This is a bank/financial company. A standard DCF does not suit it, so ignore the result."))
+    out.extend(dv.validate_company_data(cd))
     return out
 
 

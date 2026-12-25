@@ -350,10 +350,14 @@ def news_item(n: dict) -> str:
     return f"<div class='news'>{link}<br><small>{html.escape(n.get('source', ''))} · {n.get('date', '')}</small></div>"
 
 
-def hero_html(name: str, symbol: str, sector: str | None, scenario: str, per_share: float, price: float, diff: float,
+def hero_html(name: str, symbol: str, sector: str | None, scenario: str, per_share: float, price: float | None, diff: float,
               label: str, vals: dict, basis: str) -> str:
     short = name.replace(" Limited", "").replace(" Ltd.", "").replace(" Ltd", "").strip() or symbol
-    if math.isfinite(diff):
+    if not (price and price > 0) and math.isfinite(per_share):
+        lede = (f"Our {scenario} case values each share at {_fmt(per_share)}. A live market price is not available "
+                "right now, so there is no comparison with the market. Enter a CMP in the sidebar to see one.")
+        g_text = f"{_fmt(per_share)} fair value. Market price unavailable."
+    elif math.isfinite(diff):
         lede = (f"Our {scenario} case values each share at {_fmt(per_share)}, which is {abs(diff) * 100:.0f}% "
                 f"{'above' if diff > 0 else 'below'} today's market price (CMP) of {_fmt(price)}. "
                 f"On these assumptions the stock looks <b>{label}</b>.")
@@ -377,13 +381,14 @@ def hero_html(name: str, symbol: str, sector: str | None, scenario: str, per_sha
 
 
 def scenario_cards_html(vals: dict, price: float, blurbs: dict, selected: str) -> str:
+    price = price if price and price > 0 else None
     top = max([v for v in list(vals.values()) + [price] if v is not None and math.isfinite(v)] or [1.0])
     cards = []
     for i, s in enumerate(("Bear", "Base", "Bull")):
         v = vals[s]
-        d = v / price - 1 if math.isfinite(v) and price > 0 else float("nan")
+        d = v / price - 1 if math.isfinite(v) and price else float("nan")
         w_val = max(2.0, min(100.0, v / top * 100)) if math.isfinite(v) and v > 0 else 2.0
-        w_cmp = max(2.0, min(100.0, price / top * 100))
+        w_cmp = max(2.0, min(100.0, price / top * 100)) if price else 0.0
         cards.append(
             f"<div class='card c-{s} rise{' sel' if s == selected else ''}' style='--d:{i}'>"
             f"<div class='c-top'><span class='c-label'>{s} case</span><span class='tagdiff {_cls(d)}'>{_pct(d)} vs CMP</span></div>"
@@ -394,9 +399,10 @@ def scenario_cards_html(vals: dict, price: float, blurbs: dict, selected: str) -
     return f"<div class='cards'>{''.join(cards)}</div>"
 
 
-def live_html(vals: dict, price: float, selected: str) -> str:
+def live_html(vals: dict, price: float | None, selected: str) -> str:
+    price = price if price and price > 0 else None
     pills = "".join(f"<span class='pill{' on' if s == selected else ''}'>{s} {_fmt(vals[s])} "
-                    f"({_pct(vals[s] / price - 1 if math.isfinite(vals[s]) and price > 0 else float('nan'))})</span>"
+                    f"({_pct(vals[s] / price - 1 if math.isfinite(vals[s]) and price else float('nan'))})</span>"
                     for s in ("Bear", "Base", "Bull"))
     return f"<div class='live'><small>Live result vs CMP {_fmt(price)}: changes as you edit the boxes below</small><div class='pills'>{pills}</div></div>"
 
@@ -441,7 +447,7 @@ def ratios_html(cd) -> str:
 
 def footer_html() -> str:
     return ("<div class='foot'><b>DCF Studio</b><br>A learning project, not investment advice. A DCF is only as good as its "
-            "assumptions. Financial ratios are calculated mathematically from raw statements to ensure 100% accuracy. "
+            "assumptions. Financial ratios are calculated from the raw statements as reported by the data provider, which can be incomplete or wrong. "
             "Always cross-check important numbers on NSE or Screener.in before relying on them. "
-            "Not suitable for banks and financial companies.<br><br>"
+            "A standard DCF is not suitable for banks and most financial companies.<br><br>"
             "<span style='color: #6EA2FF; font-weight: 600; font-size: 0.9rem; letter-spacing: 0.5px;'>Created by Shivam Chintawar</span></div>")

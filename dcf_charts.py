@@ -22,8 +22,9 @@ def _style(fig: go.Figure, height: int = 380) -> go.Figure:
     return fig
 
 
-def heatmap(grid, price: float) -> go.Figure:
-    z = grid.values / price - 1 if price > 0 else np.zeros(grid.shape)
+def heatmap(grid, price: float | None) -> go.Figure:
+    has_price = bool(price) and price > 0
+    z = grid.values / price - 1 if has_price else np.zeros(grid.shape)
     text = [["" if np.isnan(v) else f"{v:,.0f}" for v in row] for row in grid.values]
     xs = [f"{c * 100:.2f}%" for c in grid.columns]
     ys = [f"{r * 100:.1f}%" for r in grid.index]
@@ -31,9 +32,12 @@ def heatmap(grid, price: float) -> go.Figure:
         z=z, x=xs, y=ys, text=text, texttemplate="₹%{text}", textfont=dict(color="#0D1220", size=12),
         zmin=-0.5, zmax=0.5, xgap=3, ygap=3,
         colorscale=[[0, "#F08A8A"], [0.5, "#F3D27A"], [1, "#6FD8B0"]],
+        showscale=has_price,
         colorbar=dict(title=dict(text="vs CMP", font=dict(color=MUTED, size=12)), tickformat=".0%", outlinewidth=0,
                       thickness=10, len=0.9, tickfont=dict(color=MUTED, size=11)),
-        hovertemplate="Required return %{y} | long-run growth %{x}<br>Value ₹%{text}<br>%{z:.0%} vs CMP<extra></extra>"))
+        hovertemplate=("Required return %{y} | long-run growth %{x}<br>Value ₹%{text}<br>%{z:.0%} vs CMP<extra></extra>"
+                       if has_price else
+                       "Required return %{y} | long-run growth %{x}<br>Value ₹%{text}<br>Market price unavailable<extra></extra>")))
     fig.add_trace(go.Scatter(x=[xs[len(xs) // 2]], y=[ys[len(ys) // 2]], mode="markers", hoverinfo="skip",
                              showlegend=False, marker=dict(symbol="square-open", size=40, line=dict(width=3, color="#FFFFFF"))))
     _style(fig, 460).update_layout(xaxis_title="Long-run (terminal) growth", yaxis_title="Required return (WACC)")

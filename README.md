@@ -14,8 +14,9 @@ DCF Studio combines financial data, customisable assumptions, scenario analysis 
 ### 1. Company Search & Financial Data
 
 - Search companies by name or NSE symbol.
-- Fetch financial information using Yahoo Finance (`yfinance`).
-- Retrieve historical financial statements and selected market data.
+- Fetch financial statements and company data from Yahoo Finance (`yfinance`).
+- Fetch the share price through a validated fallback chain (Yahoo, Yahoo chart API, optional Alpha Vantage BSE). A price is shown only if it is numeric, above zero, for the right company and exchange, and not stale. Its source and date are displayed.
+- The DCF value does **not** depend on the live price. If no price can be found, the valuation still works and the market comparison is shown as unavailable.
 - Use automatically suggested assumptions as starting points.
 
 ### 2. DCF Valuation Model
@@ -70,7 +71,11 @@ Selected financial metrics include:
 - Current ratio
 - P/E and P/B ratios, where available
 
-The application also includes model sanity checks and data warnings.
+The application also includes model sanity checks and data warnings:
+
+- Bank, NBFC, insurer and other financial-company detection (Yahoo industry, company name and a symbol list), with wording suited to each.
+- Revenue-anomaly detection: a fall of more than 20% between consecutive fiscal years, or between the last fiscal year and the trailing four quarters. The years and values are shown. Headlines are used only as supporting evidence of a demerger, never as proof.
+- Missing-data checks that distinguish missing values from genuine zeros.
 
 ### 7. Excel Export
 
@@ -87,6 +92,8 @@ Export valuation scenarios and supporting model outputs into an Excel workbook f
 | Pandas | Data processing |
 | NumPy | Numerical calculations |
 | yfinance | Financial and market data |
+| requests | Direct Yahoo chart API and optional Alpha Vantage calls |
+| pytest | Automated tests (development only) |
 | Plotly | Interactive visualisations |
 | OpenPyXL | Excel export |
 
@@ -99,9 +106,13 @@ DCF-Studio/
 │
 ├── app.py              # Main Streamlit application
 ├── dcf_core.py         # DCF calculations and financial data
+├── market_data.py      # Share-price providers, validation, retries
+├── dcf_validation.py   # Company classification, revenue anomalies, data checks
 ├── dcf_charts.py       # Charts and visualisations
 ├── dcf_ui.py           # Interface and styling
-├── requirements.txt    # Project dependencies
+├── tests/              # pytest suite (mocked data, no live APIs)
+├── requirements.txt    # Runtime dependencies
+├── requirements-dev.txt# Adds pytest
 └── README.md
 ```
 
@@ -148,6 +159,25 @@ streamlit run app.py
 
 The application will open in your browser.
 
+### Optional: free Alpha Vantage key (price fallback)
+
+Yahoo Finance needs no key. If you want a second, independent price source:
+
+1. Get a free key at <https://www.alphavantage.co/support/#api-key> (no card; free tier is 25 requests per day).
+2. Locally, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and paste the key. That file is git-ignored.
+3. On Streamlit Community Cloud, open **App → Settings → Secrets** and add `ALPHA_VANTAGE_API_KEY = "your-key"`.
+
+Never put the key in the source code or commit it. Without a key the app simply skips that provider.
+
+### Run the tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests use mocked data only. They need no internet access and no API keys.
+
 ---
 
 ## 📊 Valuation Methodology
@@ -175,7 +205,7 @@ $$
 ### Equity Value
 
 $$
-Equity\ Value = EV - Net\ Debt - Minority\ Interest
+Equity\ Value = EV - (Debt - Cash) - Minority\ Interest
 $$
 
 ### Intrinsic Value Per Share
@@ -190,7 +220,12 @@ The model uses a five-year explicit forecast period followed by a terminal value
 
 ## ⚠️ Limitations & Disclaimer
 
-- Financial data is sourced from external providers and may be incomplete, delayed or inconsistent.
+- Financial data is sourced from external providers and may be incomplete, delayed or inconsistent. Statements, share counts and the company profile come only from Yahoo Finance. No reliable free alternative was found, so when Yahoo is unavailable the app asks for manual input instead of guessing.
+- Share prices can come from Yahoo or, optionally, Alpha Vantage's BSE listing (free tier: 25 requests a day). The BSE price is matched to the NSE symbol by ticker only and is labelled as such. Whether Alpha Vantage covers every Indian ticker was not verified.
+- Yahoo Finance has no official free API. Requests from shared cloud servers can be rate-limited, which is the main cause of missing data.
+- Working capital is a simple assumption (a share of revenue growth), not read from the balance sheet. Debt as reported by Yahoo may include lease liabilities. Cash flows are discounted at year end, not mid-year.
+- Demerger detection uses news headlines as supporting evidence only. It cannot confirm a demerger. Bank and NBFC detection uses Yahoo industry, the company name and a symbol list that is not exhaustive.
+- The Excel export contains calculated values, not live formulas.
 - Automatically generated assumptions are starting points, not verified analyst forecasts.
 - Valuation results are sensitive to revenue growth, margins, WACC and terminal growth assumptions.
 - A standard FCFF DCF is generally unsuitable for banks and many financial institutions.
