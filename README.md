@@ -1,4 +1,3 @@
-
 # DCF Studio
 
 ### An Interactive Discounted Cash Flow Valuation Dashboard
@@ -111,8 +110,13 @@ DCF-Studio/
 ├── dcf_charts.py       # Charts and visualisations
 ├── dcf_ui.py           # Interface and styling
 ├── tests/              # pytest suite (mocked data, no live APIs)
+├── .streamlit/
+│   ├── config.toml           # Theme colours (keeps the dark navy look on newer Streamlit)
+│   └── secrets.toml.example  # Template for the optional API key
 ├── requirements.txt    # Runtime dependencies
 ├── requirements-dev.txt# Adds pytest
+├── pytest.ini          # Test settings
+├── AUDIT_REPORT.md     # Technical audit and test report
 └── README.md
 ```
 
@@ -157,7 +161,13 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The application will open in your browser.
+If your terminal says `streamlit` is not recognised (common on Windows), use:
+
+```bash
+python -m streamlit run app.py
+```
+
+The application will open in your browser. Run the command from the folder that contains `app.py`, so that Streamlit also picks up `.streamlit/config.toml`. That file sets the theme colours; without it, newer Streamlit versions show their own default dark colours in some boxes.
 
 ### Optional: free Alpha Vantage key (price fallback)
 
@@ -177,6 +187,10 @@ pytest
 ```
 
 The tests use mocked data only. They need no internet access and no API keys.
+
+---
+
+Tested with Python 3.12, Streamlit 1.69, yfinance 1.9 and pandas 3.1. Streamlit Community Cloud deployment was not part of the automated tests. See `AUDIT_REPORT.md` for the full test and audit notes.
 
 ---
 
